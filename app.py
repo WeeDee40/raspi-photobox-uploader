@@ -320,4 +320,6 @@ def run_upload(config, event):
 
 if __name__ == "__main__":
     init_db(DB_PATH)
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    # Nur lokal: Die Einstellungsseite zeigt den API-Schlüssel und hat keine Anmeldung.
+    # Von einem anderen Gerät per SSH-Tunnel: ssh -L 5001:localhost:5000 patrick@<box>
+    app.run(host="127.0.0.1", port=5000, debug=False)
