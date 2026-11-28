@@ -24,7 +24,7 @@ from pathlib import Path
 
 import requests
 
-from automatik import boot_id, lade_aktiv
+from automatik import boot_id, lade_aktiv, pibooth_laeuft
 from uploader import (
     REQUEST_TIMEOUT,
     _api_headers,
@@ -44,6 +44,8 @@ from uploadplan import (
 )
 
 EVENTS_ALLE_SEKUNDEN = 600
+ZUSTAND_ALLE_SEKUNDEN = 120     # Lebenszeichen für die Ampel im Admin
+KAMERA_USB = ("04a9:", "04b0:", "054c:", "04cb:")   # Canon, Nikon, Sony, Fujifilm
 HOECHSTENS_JE_DURCHLAUF = 60
 FEHLER_BIS_PAUSE = 5
 
@@ -78,6 +80,7 @@ zustand = {
 }
 jetzt = threading.Event()   # «Jetzt hochladen» von der Startseite
 _fehler = {}                # datei -> Anzahl Fehlschläge in diesem Lauf
+_offen_seit = None          # seit wann warten Fotos (monotonic), None = keine
 
 
 def _db(db_path):
@@ -197,6 +200,19 @@ def _drucker_text(config):
     return f"{name} angeschlossen, {zustand}"
 
 
+def _kamera_text():
+    """Name der angeschlossenen Kamera aus lsusb, sonst ""."""
+    try:
+        usb = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for zeile in usb.splitlines():
+        teile = zeile.split("ID ", 1)
+        if len(teile) == 2 and (teile[1].startswith(KAMERA_USB) or "Camera" in teile[1]):
+            return teile[1][10:].strip()[:60]
+    return ""
+
+
 def _zustand_sammeln(config, state_path, zaehler, offen, ruhend):
     ordner = config.get("photo_path", "") or str(Path.home())
     try:
@@ -227,10 +243,14 @@ def _zustand_sammeln(config, state_path, zaehler, offen, ruhend):
         "speicher_frei_mb": frei,
         "laufzeit_s": laufzeit,
         "drucker": _drucker_text(config),
+        "kamera": _kamera_text(),
+        "pibooth": pibooth_laeuft(),
+        "offen_seit_min": int((time.monotonic() - _offen_seit) // 60) if _offen_seit is not None else 0,
         "netz": ", ".join(netze)[:60],
         "zu_hause": zustand.get("zu_hause", False),
         "meldung": re.sub(r"\s+", " ", zustand.get("meldung", ""))[:300],
     }
+    daten["kamera_da"] = bool(daten["kamera"])
     return {k: v for k, v in daten.items() if v is not None}
 
 
@@ -256,6 +276,7 @@ def _events_der_box(config):
 
 
 def durchlauf(config_path, db_path, state_path, cache):
+    global _offen_seit
     config = load_config(config_path)
     db = _db(db_path)  # dieselbe Datei wie uploaded_photos (init_db beim Start)
     upload_db = db
@@ -327,6 +348,10 @@ def durchlauf(config_path, db_path, state_path, cache):
                 if "Verbindung" in str(res.get("error", "")) or "Zeitüberschreitung" in str(res.get("error", "")):
                     break   # Netz weg: nächster Durchlauf
         zustand["offen"] = max(0, len(plan) - geladen)
+        if zustand["offen"] and _offen_seit is None:
+            _offen_seit = time.monotonic()
+        elif not zustand["offen"]:
+            _offen_seit = None
         ruhend = sum(1 for n in _fehler.values() if n >= FEHLER_BIS_PAUSE)
         teile = [f"{cache['fotobox']}: {geladen} hochgeladen" if geladen else f"{cache['fotobox']}: nichts Neues"]
         if zustand["offen"]:
@@ -337,10 +362,12 @@ def durchlauf(config_path, db_path, state_path, cache):
             teile.append(f"{ruhend} Fotos nach {FEHLER_BIS_PAUSE} Fehlern pausiert (Uploader neu starten)")
         zustand["meldung"] = ", ".join(teile) + "." + hinweis
 
-        # Lebenszeichen an den Shop: nach jeder Abfrage der Events (alle 10 Minuten)
+        # Lebenszeichen an den Shop: alle 2 Minuten, nach jeder Abfrage der Events
         # und wenn in diesem Durchlauf etwas hochgeladen wurde
-        if cache.pop("melden", False) or geladen:
-            melde_zustand(config, _zustand_sammeln(config, state_path, zaehler, zustand["offen"], ruhend))
+        faellig = time.monotonic() - cache.get("gemeldet", -1e9) >= ZUSTAND_ALLE_SEKUNDEN
+        if cache.pop("melden", False) or geladen or faellig:
+            if melde_zustand(config, _zustand_sammeln(config, state_path, zaehler, zustand["offen"], ruhend)):
+                cache["gemeldet"] = time.monotonic()
     finally:
         db.close()
 
