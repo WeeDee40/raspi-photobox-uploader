@@ -10,6 +10,11 @@ fi
 
 echo "$(date): Pibooth autostart initiated" >> "$LOGFILE"
 
+# Anzeige vorab setzen: Beim Autostart ist sie gesetzt, beim Neustart von Hand (SSH) nicht,
+# dann scheiterte die Prüfung unten nach 30 Sekunden.
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-/home/patrick/.Xauthority}"
+
 # Warte auf X-Server
 X_READY=false
 for i in $(seq 1 30); do
