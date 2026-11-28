@@ -45,9 +45,10 @@ __version__ = "1.2.0"
 # Minuten nach dem Start, damit man beim Einrichten sieht, welches Event der
 # Uploader gewählt hat; danach sehen die Gäste nichts davon.
 _EVENT_DATEI = "/home/patrick/photobox-uploader/active_event.json"
-_EVENT_ANZEIGE_SEKUNDEN = 600
+_EVENT_ANZEIGE_SEKUNDEN = 600   # Vorgabe; pibooth.cfg [TOUCH_BUTTONS] event_anzeige_sekunden
 _start_zeit = None
 _event_text = None
+_event_sichtbar = False           # steht die Zeile gerade auf dem Bildschirm?
 
 _PRESS_FEEDBACK_DURATION = 0.25   # seconds button stays highlighted
 
@@ -176,6 +177,8 @@ def pibooth_configure(cfg):
                    "RGB colour of the bottom bar background")
     cfg.add_option('TOUCH_BUTTONS', 'bar_height_ratio', 0.22,
                    "Bottom bar height as fraction of screen height (0.15 – 0.35)")
+    cfg.add_option('TOUCH_BUTTONS', 'event_anzeige_sekunden', _EVENT_ANZEIGE_SEKUNDEN,
+                   "So lange nach dem Start steht das aktive Event oben am Bildschirm (Sekunden)")
     cfg.add_option('TOUCH_BUTTONS', 'bar_alpha', 235,
                    "Bar transparency: 0 invisible – 255 fully opaque")
 
@@ -222,11 +225,24 @@ def _lies_event_text():
     return text, event.get("_environment") == "test"
 
 
-def _draw_event_line(surface, w, text_color):
-    """Zeichnet die Event-Zeile oben, solange die Anzeigezeit läuft."""
-    global _event_text
-    if _start_zeit is None or time.monotonic() - _start_zeit > _EVENT_ANZEIGE_SEKUNDEN:
+def _draw_event_line(surface, w, text_color, win, cfg):
+    """Zeichnet die Event-Zeile oben, solange die Anzeigezeit läuft.
+
+    pibooth malt den Hintergrund im Wartezustand nicht bei jedem Durchlauf neu;
+    nach Ablauf der Zeit wird er deshalb einmal neu aufgebaut, sonst bliebe die
+    Zeile bis zum nächsten Foto stehen.
+    """
+    global _event_text, _event_sichtbar
+    try:
+        dauer = cfg.getint('TOUCH_BUTTONS', 'event_anzeige_sekunden')
+    except Exception:
+        dauer = _EVENT_ANZEIGE_SEKUNDEN
+    if _start_zeit is None or time.monotonic() - _start_zeit > dauer:
+        if _event_sichtbar:
+            _event_sichtbar = False
+            win.update()   # Hintergrund neu, die Leiste zeichnet state_wait_do danach wieder
         return
+    _event_sichtbar = True
     if _event_text is None:
         _event_text = _lies_event_text()
     text, warnung = _event_text
@@ -279,7 +295,7 @@ def state_wait_do(cfg, app, win, events):
 
     # ── Bar ─────────────────────────────────────────────────────────────────
     _draw_bar(surface, w, h, bar_h, color=bar_color, alpha=bar_alpha)
-    _draw_event_line(surface, w, win.text_color)
+    _draw_event_line(surface, w, win.text_color, win, cfg)
 
     bar_top     = h - bar_h
     text_color  = win.text_color
