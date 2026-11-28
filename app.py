@@ -30,6 +30,7 @@ from uploader import (
     check_internet,
 )
 import automatik
+import hochladen
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -91,6 +92,7 @@ def index():
         internet=internet,
         upload_status=upload_status,
         autowahl=automatik.zustand,
+        auto_upload=hochladen.zustand,
     )
 
 
@@ -118,6 +120,7 @@ def activate(event_id):
     ok, res = automatik.aktiviere_event(config, event_id, STATE_PATH, "von Hand")
     if not ok:
         print(f"[ACTIVATE] fehlgeschlagen: {res}")
+    hochladen.sitzung_event_setzen(CONFIG_PATH, DB_PATH, STATE_PATH)
     return redirect(url_for("index"))
 
 
@@ -135,12 +138,18 @@ def api_bereit():
 @app.route("/deactivate")
 def deactivate():
     clear_active_event()
+    hochladen.sitzung_event_setzen(CONFIG_PATH, DB_PATH, STATE_PATH)
     return redirect(url_for("index"))
 
 
 @app.route("/upload", methods=["POST"])
 def upload():
     """Startet den Upload-Prozess in einem Hintergrund-Thread."""
+    # Box mit eigenem Schlüssel: die Automatik lädt (Probebilder bleiben auf der Box)
+    if hochladen.zustand["aktiv"]:
+        hochladen.jetzt.set()
+        return redirect(url_for("index"))
+
     if upload_status["running"]:
         return redirect(url_for("index"))
 
@@ -296,14 +305,26 @@ def run_upload(config, event):
 
 # ── Start ─────────────────────────────────────────────────────────────
 
+
+def _hintergrund_start():
+    try:
+        hochladen.sitzung_starten(CONFIG_PATH, DB_PATH, STATE_PATH)
+    except Exception as e:
+        print(f"[START] Sitzung anlegen fehlgeschlagen: {e}")
+    automatik.eventwahl_beim_start(CONFIG_PATH, STATE_PATH, DB_PATH)
+    try:
+        hochladen.sitzung_event_setzen(CONFIG_PATH, DB_PATH, STATE_PATH)
+    except Exception as e:
+        print(f"[START] Event der Sitzung setzen fehlgeschlagen: {e}")
+    hochladen.schleife(CONFIG_PATH, DB_PATH, STATE_PATH)
+
+
 if __name__ == "__main__":
     init_db(DB_PATH)
-    # Eventwahl beim Start (eigener Schlüssel der Box), bevor pibooth startet
-    threading.Thread(
-        target=automatik.eventwahl_beim_start,
-        args=(CONFIG_PATH, STATE_PATH, DB_PATH),
-        daemon=True,
-    ).start()
+    # Hintergrund: Sitzung anlegen und vorhandene Fotos zuordnen, Eventwahl
+    # (eigener Schlüssel der Box), beides bevor pibooth startet; dann die
+    # Schleife, die automatisch hochlädt.
+    threading.Thread(target=_hintergrund_start, daemon=True).start()
     # Nur lokal: Die Einstellungsseite zeigt den API-Schlüssel und hat keine Anmeldung.
     # Von einem anderen Gerät per SSH-Tunnel: ssh -L 5001:localhost:5000 patrick@<box>
     app.run(host="127.0.0.1", port=5000, debug=False)

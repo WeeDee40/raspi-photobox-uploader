@@ -70,6 +70,16 @@
                     {% endif %}
 
                     <hr>
+                    {% if auto_upload and auto_upload.aktiv %}
+                    <div class="alert {{ 'alert-warning' if auto_upload.zu_hause else 'alert-success' }} py-2 small mb-3">
+                        <i class="bi bi-arrow-repeat me-1"></i>
+                        <strong>Automatisch hochladen:</strong> {{ auto_upload.meldung }}
+                        {% if auto_upload.zu_hause %}<br><i class="bi bi-house me-1"></i>Die Box ist im Heimnetz: Fotos aus dieser Sitzung gelten als Probebilder und bleiben auf der Box.{% endif %}
+                        <br><span class="text-muted">Zuletzt geprüft {{ auto_upload.letzte_pruefung or '–' }}{% if auto_upload.zuletzt_hochgeladen %}, zuletzt hochgeladen {{ auto_upload.zuletzt_hochgeladen }}{% endif %}.</span>
+                    </div>
+                    {% elif auto_upload and auto_upload.meldung %}
+                    <p class="small text-muted mb-3"><i class="bi bi-info-circle me-1"></i>{{ auto_upload.meldung }}</p>
+                    {% endif %}
                     <div class="d-flex gap-2">
                         <form method="POST" action="/upload">
                             <button type="submit" class="btn btn-lg btn-success" {{ 'disabled' if upload_status.running or not internet }}>

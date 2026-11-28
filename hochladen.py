@@ -1,0 +1,270 @@
+"""Automatisch hochladen (Schritt 3 und 4 aus PLAN-fotobox-ablauf.md).
+
+Eine Hintergrundschleife prüft jede Minute (config.json «check_interval»):
+1. neue Fotos im Fotoordner der laufenden Sitzung zuordnen,
+2. ob die Box mit einem Heimnetz verbunden ist (dann ist die Sitzung eine
+   Probe-Sitzung und ihre Fotos bleiben auf der Box),
+3. alle 10 Minuten die Events der Box beim Shop (nur mit eigenem Schlüssel
+   der Box lädt die Schleife überhaupt hoch),
+4. Fotos hochladen, jedes zum Event seiner Sitzung (uploadplan.py).
+
+Fehler werden gezählt und angezeigt; ein Foto, das fünfmal scheitert, ruht bis
+zum nächsten Start des Uploaders. Nichts wird gelöscht.
+"""
+
+import os
+import sqlite3
+import subprocess
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import requests
+
+from automatik import boot_id, lade_aktiv
+from uploader import (
+    REQUEST_TIMEOUT,
+    _api_headers,
+    _api_url,
+    api_upload_photo,
+    is_uploaded,
+    load_config,
+    load_raw_config,
+    mark_uploaded,
+)
+from uploadplan import (
+    erste_sitzung_beim_start,
+    heimnetz_verbunden,
+    ist_probe,
+    neue_zuordnungen,
+    plane_uploads,
+)
+
+EVENTS_ALLE_SEKUNDEN = 600
+HOECHSTENS_JE_DURCHLAUF = 60
+FEHLER_BIS_PAUSE = 5
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sitzungen (
+    boot_id   TEXT PRIMARY KEY,
+    nr        INTEGER NOT NULL,
+    beginn    TEXT NOT NULL,
+    probe     INTEGER NOT NULL DEFAULT 0,
+    event_id  INTEGER,
+    umgebung  TEXT
+);
+CREATE TABLE IF NOT EXISTS foto_sitzung (
+    datei     TEXT PRIMARY KEY,
+    boot_id   TEXT NOT NULL,
+    gesehen   TEXT NOT NULL
+);
+"""
+
+# Zustand für Startseite und /api/upload-status
+zustand = {
+    "aktiv": False,          # lädt diese Box automatisch hoch (eigener Schlüssel)?
+    "fotobox": None,
+    "online": False,
+    "zu_hause": False,
+    "letzte_pruefung": None,
+    "zuletzt_hochgeladen": None,
+    "sitzung": {"hochgeladen": 0, "fehler": 0},
+    "zaehler": {},
+    "offen": 0,
+    "meldung": "Startet …",
+}
+jetzt = threading.Event()   # «Jetzt hochladen» von der Startseite
+_fehler = {}                # datei -> Anzahl Fehlschläge in diesem Lauf
+
+
+def _db(db_path):
+    db = sqlite3.connect(str(db_path), timeout=30)
+    db.executescript(_SCHEMA)
+    return db
+
+
+def _jetzt_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def aktive_verbindungen():
+    try:
+        out = subprocess.run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return [z.replace("\\:", ":") for z in out.splitlines() if z.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _fotodateien(config):
+    ordner = config.get("photo_path", "")
+    endungen = tuple(config.get("supported_extensions", [".jpg", ".jpeg", ".png"]))
+    if not ordner or not os.path.isdir(ordner):
+        return ordner, []
+    return ordner, [d for d in os.listdir(ordner)
+                    if d.lower().endswith(endungen) and os.path.isfile(os.path.join(ordner, d))]
+
+
+def _zuordnen(db, config, sitzung):
+    ordner, dateien = _fotodateien(config)
+    bekannt = dict(db.execute("SELECT datei, boot_id FROM foto_sitzung").fetchall())
+    neu = neue_zuordnungen(bekannt, dateien, sitzung)
+    if neu:
+        db.executemany("INSERT OR IGNORE INTO foto_sitzung (datei, boot_id, gesehen) VALUES (?, ?, ?)",
+                       [(d, s, _jetzt_text()) for d, s in neu.items()])
+        db.commit()
+    return len(neu)
+
+
+def sitzung_starten(config_path, db_path, state_path):
+    """Beim Start des Uploaders, bevor pibooth startet: Sitzung anlegen und die
+    Fotos, die schon da sind, der richtigen Sitzung zuordnen."""
+    config = load_config(config_path)
+    db = _db(db_path)
+    try:
+        b = boot_id()
+        vorhanden = db.execute("SELECT 1 FROM sitzungen WHERE boot_id = ?", (b,)).fetchone()
+        vorige = db.execute("SELECT boot_id FROM sitzungen ORDER BY nr DESC LIMIT 1").fetchone()
+        ziel = erste_sitzung_beim_start(not vorhanden, vorige[0] if vorige else None)
+        if not vorhanden:
+            nr = (db.execute("SELECT COALESCE(MAX(nr), 0) FROM sitzungen").fetchone()[0] or 0) + 1
+            db.execute("INSERT INTO sitzungen (boot_id, nr, beginn) VALUES (?, ?, ?)", (b, nr, _jetzt_text()))
+            db.commit()
+        n = _zuordnen(db, config, ziel or b)
+        print(f"[HOCHLADEN] Sitzung {b[:8]} ({'neu' if not vorhanden else 'läuft schon'}), "
+              f"{n} vorhandene Fotos zugeordnet zu {(ziel or b)[:12]}")
+        _probe_pruefen(db, config_path, b, state_path)
+    finally:
+        db.close()
+
+
+def sitzung_event_setzen(config_path, db_path, state_path):
+    """Hält fest, welches Event in der laufenden Sitzung aktiv ist (nach der
+    Eventwahl beim Start und nach jedem Aktivieren oder Abwählen von Hand)."""
+    config = load_config(config_path)
+    event = lade_aktiv(state_path)
+    db = _db(db_path)
+    try:
+        db.execute("UPDATE sitzungen SET event_id = ?, umgebung = ? WHERE boot_id = ?",
+                   (int(event["id"]) if event else None, config.get("active_environment"), boot_id()))
+        db.commit()
+        _probe_pruefen(db, config_path, boot_id(), state_path)
+    finally:
+        db.close()
+
+
+def _probe_pruefen(db, config_path, b, state_path):
+    """Setzt die Probe-Markierung der Sitzung (bleibt gesetzt, einmal zu Hause
+    heisst: ganze Sitzung Probe)."""
+    heimnetze = load_raw_config(config_path).get("heimnetze", [])
+    zu_hause = heimnetz_verbunden(aktive_verbindungen(), heimnetze)
+    zustand["zu_hause"] = zu_hause
+    event = lade_aktiv(state_path)
+    probe = ist_probe(b, zu_hause, bool(heimnetze), (event or {}).get("_activated_boot_id", ""))
+    if probe:
+        db.execute("UPDATE sitzungen SET probe = 1 WHERE boot_id = ?", (b,))
+        db.commit()
+
+
+def _events_der_box(config):
+    resp = requests.get(_api_url(config, "/api/events/active"), headers=_api_headers(config), timeout=REQUEST_TIMEOUT)
+    data = resp.json()
+    if resp.status_code != 200 or not data.get("success"):
+        raise RuntimeError(data.get("error", f"HTTP {resp.status_code}"))
+    return data.get("fotobox"), data.get("events", [])
+
+
+def durchlauf(config_path, db_path, state_path, cache):
+    config = load_config(config_path)
+    db = _db(db_path)  # dieselbe Datei wie uploaded_photos (init_db beim Start)
+    upload_db = db
+    try:
+        b = boot_id()
+        _zuordnen(db, config, b)
+        _probe_pruefen(db, config_path, b, state_path)
+        zustand["letzte_pruefung"] = datetime.now().strftime("%d.%m. %H:%M")
+
+        if not config.get("api_key"):
+            zustand.update(aktiv=False, meldung="Kein API-Schlüssel eingetragen.")
+            return
+
+        if time.monotonic() - cache.get("zeit", -1e9) > EVENTS_ALLE_SEKUNDEN or jetzt.is_set():
+            try:
+                fotobox, events = _events_der_box(config)
+                cache.update(zeit=time.monotonic(), fotobox=fotobox, events=events, umgebung=config.get("active_environment"))
+                zustand["online"] = True
+            except (requests.RequestException, ValueError, RuntimeError) as e:
+                zustand.update(online=False, meldung=f"Shop nicht erreichbar ({type(e).__name__}); nächster Versuch in einer Minute.")
+                cache["zeit"] = time.monotonic() - EVENTS_ALLE_SEKUNDEN + 60
+                return
+        if cache.get("umgebung") != config.get("active_environment"):
+            cache.clear()   # Umgebung gewechselt: beim nächsten Durchlauf neu fragen
+            return
+
+        zustand["fotobox"] = cache.get("fotobox")
+        if not cache.get("fotobox"):
+            zustand.update(aktiv=False, meldung="Gemeinsamer Schlüssel: Hochladen wie bisher von Hand.")
+            return
+        zustand["aktiv"] = True
+
+        offene = {int(e["id"]) for e in cache.get("events", [])}
+        aktiv = lade_aktiv(state_path)
+        hinweis = ""
+        if aktiv and aktiv.get("_environment") == config.get("active_environment") and int(aktiv["id"]) not in offene:
+            hinweis = " Das aktive Event nimmt der Shop nicht mehr an (abgeschlossen?); beim nächsten Start wählt die Box neu."
+
+        fotos = dict(db.execute("SELECT datei, boot_id FROM foto_sitzung").fetchall())
+        sitzungen = {r[0]: {"probe": bool(r[1]), "event_id": r[2], "umgebung": r[3]}
+                     for r in db.execute("SELECT boot_id, probe, event_id, umgebung FROM sitzungen")}
+        ordner = config.get("photo_path", "")
+
+        def schon(datei, event_id):
+            pfad = os.path.join(ordner, datei)
+            return not os.path.isfile(pfad) or is_uploaded(upload_db, pfad, event_id)
+
+        plan, zaehler = plane_uploads(fotos, sitzungen, config.get("active_environment"), schon, offene)
+        plan = [(d, e) for d, e in plan if _fehler.get(d, 0) < FEHLER_BIS_PAUSE]
+        zustand["zaehler"] = zaehler
+        zustand["offen"] = len(plan)
+
+        geladen = 0
+        for datei, event_id in plan[:HOECHSTENS_JE_DURCHLAUF]:
+            pfad = os.path.join(ordner, datei)
+            res = api_upload_photo(config, event_id, pfad)
+            if res["success"]:
+                mark_uploaded(upload_db, pfad, event_id)
+                geladen += 1
+                zustand["sitzung"]["hochgeladen"] += 1
+                zustand["zuletzt_hochgeladen"] = datetime.now().strftime("%d.%m. %H:%M")
+                _fehler.pop(datei, None)
+            else:
+                _fehler[datei] = _fehler.get(datei, 0) + 1
+                zustand["sitzung"]["fehler"] += 1
+                if "Verbindung" in str(res.get("error", "")) or "Zeitüberschreitung" in str(res.get("error", "")):
+                    break   # Netz weg: nächster Durchlauf
+        zustand["offen"] = max(0, len(plan) - geladen)
+        ruhend = sum(1 for n in _fehler.values() if n >= FEHLER_BIS_PAUSE)
+        teile = [f"{cache['fotobox']}: {geladen} hochgeladen" if geladen else f"{cache['fotobox']}: nichts Neues"]
+        if zustand["offen"]:
+            teile.append(f"{zustand['offen']} warten")
+        if zaehler.get("probe"):
+            teile.append(f"{zaehler['probe']} Probebilder bleiben auf der Box")
+        if ruhend:
+            teile.append(f"{ruhend} Fotos nach {FEHLER_BIS_PAUSE} Fehlern pausiert (Uploader neu starten)")
+        zustand["meldung"] = ", ".join(teile) + "." + hinweis
+    finally:
+        db.close()
+
+
+def schleife(config_path, db_path, state_path):
+    cache = {}
+    while True:
+        try:
+            durchlauf(config_path, db_path, state_path, cache)
+        except Exception as e:  # die Schleife darf nie sterben
+            zustand["meldung"] = f"Fehler im Durchlauf: {e}"
+            print(f"[HOCHLADEN] FEHLER: {e}")
+        jetzt.clear()
+        intervall = max(30, int(load_config(config_path).get("check_interval", 60) or 60))
+        jetzt.wait(intervall)

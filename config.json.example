@@ -2,16 +2,17 @@
     "environments": {
         "production": {
             "name": "Produktiv",
-            "shop_url": "https://rent4events.ch",
+            "shop_url": "https://rent4events.bi-gerbers.ch",
             "api_key": "DEIN-PRODUKTIV-API-KEY-HIER"
         },
         "test": {
-            "name": "Q-System",
-            "shop_url": "https://hosting217409.ae921.netcup.net",
+            "name": "Testumgebung",
+            "shop_url": "https://rent4events-test.bi-gerbers.ch",
             "api_key": "DEIN-TEST-API-KEY-HIER"
         }
     },
     "active_environment": "production",
+    "heimnetze": ["Starlink Längimoos"],
     "photo_path": "/home/patrick/pibooth",
     "template_path": "/home/patrick/.config/pibooth/template.xml",
     "pibooth_cfg_path": "/home/patrick/.config/pibooth/pibooth.cfg",
