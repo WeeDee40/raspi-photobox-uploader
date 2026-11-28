@@ -48,7 +48,7 @@ def boot_id():
 
 def pibooth_laeuft():
     try:
-        return subprocess.run(["pgrep", "-f", "pibooth_env/bin/pibooth"],
+        return subprocess.run(["pgrep", "-f", "pibooth_env/bin/[p]ibooth"],
                               capture_output=True).returncode == 0
     except OSError:
         return False

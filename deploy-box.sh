@@ -79,7 +79,7 @@ rm -rf \$T
 sudo -n systemctl restart photobox-uploader
 sleep 4
 echo \"    Uploader: \$(systemctl is-active photobox-uploader), Stand \$(cat \$U/.deployed)\"
-if pgrep -f pibooth_env/bin/pibooth >/dev/null; then
+if pgrep -f 'pibooth_env/bin/[p]ibooth' >/dev/null; then
     echo '    pibooth läuft: Startskript, Plugin und Vorlage gelten ab dem nächsten Start.'
 fi"
 
