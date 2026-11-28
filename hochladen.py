@@ -214,10 +214,12 @@ def durchlauf(config_path, db_path, state_path, cache):
         if aktiv and aktiv.get("_environment") == config.get("active_environment") and int(aktiv["id"]) not in offene:
             hinweis = " Das aktive Event nimmt der Shop nicht mehr an (abgeschlossen?); beim nächsten Start wählt die Box neu."
 
-        fotos = dict(db.execute("SELECT datei, boot_id FROM foto_sitzung").fetchall())
+        ordner = config.get("photo_path", "")
+        # nur Fotos, die noch auf der Box liegen (gelöschte bleiben in der Tabelle, zählen aber nicht)
+        fotos = {d: s for d, s in db.execute("SELECT datei, boot_id FROM foto_sitzung").fetchall()
+                 if os.path.isfile(os.path.join(ordner, d))}
         sitzungen = {r[0]: {"probe": bool(r[1]), "event_id": r[2], "umgebung": r[3]}
                      for r in db.execute("SELECT boot_id, probe, event_id, umgebung FROM sitzungen")}
-        ordner = config.get("photo_path", "")
 
         def schon(datei, event_id):
             pfad = os.path.join(ordner, datei)
