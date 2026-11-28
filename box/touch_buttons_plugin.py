@@ -32,12 +32,22 @@ subsurface (upper content area only) to Background.resize()/paint(). This
 prevents pibooth from placing text/icons in the bar zone.
 """
 
+import json
+import time
 import types
 import pygame
 import pibooth
 from pibooth.utils import PoolingTimer, get_event_pos
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
+
+# Anzeige des aktiven Events oben am Bildschirm (seit 1.2.0): nur in den ersten
+# Minuten nach dem Start, damit man beim Einrichten sieht, welches Event der
+# Uploader gewählt hat; danach sehen die Gäste nichts davon.
+_EVENT_DATEI = "/home/patrick/photobox-uploader/active_event.json"
+_EVENT_ANZEIGE_SEKUNDEN = 600
+_start_zeit = None
+_event_text = None
 
 _PRESS_FEEDBACK_DURATION = 0.25   # seconds button stays highlighted
 
@@ -194,9 +204,52 @@ def _read_cfg(cfg):
 # Wait state
 # ---------------------------------------------------------------------------
 
+def _lies_event_text():
+    """(Text, Warnung?) für die Anzeige oben, aus der Datei des Uploaders."""
+    try:
+        with open(_EVENT_DATEI, encoding="utf-8") as f:
+            event = json.load(f)
+    except (OSError, ValueError):
+        return "Kein Event gewählt – Fotos werden nicht hochgeladen", True
+    if not event.get("id"):
+        return "Kein Event gewählt – Fotos werden nicht hochgeladen", True
+    datum = str(event.get("event_date", ""))[:10]
+    if len(datum) == 10:
+        datum = "%s.%s.%s" % (datum[8:10], datum[5:7], datum[0:4])
+    text = "Event: %s · %s" % (event.get("event_name", "?"), datum)
+    if event.get("_environment") == "test":
+        text += " · TESTUMGEBUNG"
+    return text, event.get("_environment") == "test"
+
+
+def _draw_event_line(surface, w, text_color):
+    """Zeichnet die Event-Zeile oben, solange die Anzeigezeit läuft."""
+    global _event_text
+    if _start_zeit is None or time.monotonic() - _start_zeit > _EVENT_ANZEIGE_SEKUNDEN:
+        return
+    if _event_text is None:
+        _event_text = _lies_event_text()
+    text, warnung = _event_text
+    h = surface.get_size()[1]
+    font_size = max(16, h // 28)
+    try:
+        font = pygame.font.Font(None, font_size)
+    except Exception:
+        font = pygame.font.SysFont(None, font_size)
+    farbe = (255, 200, 60) if warnung else text_color
+    text_surf = font.render(text, True, farbe)
+    pad = font_size // 3
+    box = pygame.Surface((min(w - 2 * pad, text_surf.get_width() + 2 * pad), text_surf.get_height() + pad), pygame.SRCALPHA)
+    box.fill((0, 0, 0, 170))
+    box.blit(text_surf, (pad, pad // 2))
+    surface.blit(box, (pad, pad))
+
+
 @pibooth.hookimpl
 def state_wait_enter(cfg, app, win):
-    global _win_patched
+    global _win_patched, _start_zeit
+    if _start_zeit is None:
+        _start_zeit = time.monotonic()
     if not _win_patched:
         _patch_win_for_bar(win, cfg)
         _win_patched = True
@@ -226,6 +279,7 @@ def state_wait_do(cfg, app, win, events):
 
     # ── Bar ─────────────────────────────────────────────────────────────────
     _draw_bar(surface, w, h, bar_h, color=bar_color, alpha=bar_alpha)
+    _draw_event_line(surface, w, win.text_color)
 
     bar_top     = h - bar_h
     text_color  = win.text_color

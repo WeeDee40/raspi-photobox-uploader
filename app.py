@@ -29,6 +29,7 @@ from uploader import (
     get_upload_stats,
     check_internet,
 )
+import automatik
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -89,6 +90,7 @@ def index():
         configured=configured,
         internet=internet,
         upload_status=upload_status,
+        autowahl=automatik.zustand,
     )
 
 
@@ -113,45 +115,21 @@ def events():
 @app.route("/activate/<int:event_id>")
 def activate(event_id):
     config = load_config(CONFIG_PATH)
-    result = api_get_event_status(config, event_id)
-
-    if result["success"]:
-        event = result["event"]
-
-        # Aktivierungs-Zeitstempel setzen (für Zeitfenster-Filter beim Upload)
-        event["_activated_at"] = datetime.now(timezone.utc).isoformat()
-
-        # Template herunterladen wenn der Shop eines bereitstellt
-        template_url = event.get("template_url")
-        template_path = config.get("template_path", "")
-        template_ok = None  # None = kein Template; True = OK; False = Fehler
-
-        if template_url and template_path:
-            dl = api_download_template(config, template_url, template_path)
-            template_ok = dl["success"]
-            if not template_ok:
-                print(f"[ACTIVATE] Template-Download fehlgeschlagen: {dl.get('error')}")
-        elif template_url and not template_path:
-            print("[ACTIVATE] Template verfügbar, aber kein template_path konfiguriert.")
-
-        # pibooth.cfg captures aktualisieren
-        pibooth_cfg_path = config.get("pibooth_cfg_path", "")
-        captures = event.get("captures", [1])
-        if pibooth_cfg_path:
-            cap_result = update_pibooth_captures(pibooth_cfg_path, captures)
-            if not cap_result["success"]:
-                print(f"[ACTIVATE] pibooth.cfg-Update fehlgeschlagen: {cap_result.get('error')}")
-        else:
-            print("[ACTIVATE] Kein pibooth_cfg_path konfiguriert — captures nicht aktualisiert.")
-
-        # Status im Event-Objekt mitführen (für die UI)
-        event["_template_url"] = template_url or ""
-        event["_template_ok"] = template_ok
-        event["_captures"] = captures
-
-        save_active_event(event)
-
+    ok, res = automatik.aktiviere_event(config, event_id, STATE_PATH, "von Hand")
+    if not ok:
+        print(f"[ACTIVATE] fehlgeschlagen: {res}")
     return redirect(url_for("index"))
+
+
+@app.route("/api/bereit")
+def api_bereit():
+    """Für das Startskript von pibooth: Ist die Eventwahl beim Start fertig?"""
+    event = load_active_event()
+    return jsonify({
+        "bereit": automatik.zustand["bereit"],
+        "meldung": automatik.zustand["meldung"],
+        "event": event.get("event_name") if event else None,
+    })
 
 
 @app.route("/deactivate")
@@ -320,6 +298,12 @@ def run_upload(config, event):
 
 if __name__ == "__main__":
     init_db(DB_PATH)
+    # Eventwahl beim Start (eigener Schlüssel der Box), bevor pibooth startet
+    threading.Thread(
+        target=automatik.eventwahl_beim_start,
+        args=(CONFIG_PATH, STATE_PATH, DB_PATH),
+        daemon=True,
+    ).start()
     # Nur lokal: Die Einstellungsseite zeigt den API-Schlüssel und hat keine Anmeldung.
     # Von einem anderen Gerät per SSH-Tunnel: ssh -L 5001:localhost:5000 patrick@<box>
     app.run(host="127.0.0.1", port=5000, debug=False)

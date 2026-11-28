@@ -24,8 +24,15 @@
                 </span>
             </div>
             <div class="card-body">
+                {% if autowahl and autowahl.meldung %}
+                    <div class="alert {{ 'alert-info' if autowahl.bereit else 'alert-secondary' }} py-2 small">
+                        <i class="bi bi-magic me-1"></i>
+                        <strong>Automatische Eventwahl{% if autowahl.fotobox %} ({{ autowahl.fotobox }}){% endif %}:</strong>
+                        {{ autowahl.meldung }}{% if autowahl.zeit %} <span class="text-muted">({{ autowahl.zeit }})</span>{% endif %}
+                    </div>
+                {% endif %}
                 {% if event %}
-                    <h4>{{ event.event_name }}</h4>
+                    <h4>{{ event.event_name }}{% if event._quelle %} <small class="text-muted fs-6">({{ event._quelle }})</small>{% endif %}</h4>
                     <div class="row mt-3">
                         <div class="col-sm-6">
                             <p class="mb-1"><i class="bi bi-calendar me-1"></i> <strong>Datum:</strong> {{ event.event_date }}</p>
