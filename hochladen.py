@@ -13,6 +13,8 @@ zum nächsten Start des Uploaders. Nichts wird gelöscht.
 """
 
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -167,6 +169,84 @@ def _probe_pruefen(db, config_path, b, state_path):
         db.commit()
 
 
+DRUCKER_USB = {"1452:9201": "DNP-QW410", "1343:0005": "DNP-DSRX1"}
+
+
+def _drucker_text(config):
+    """«DNP-QW410 angeschlossen, bereit» oder «kein Drucker angeschlossen»."""
+    try:
+        usb = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        usb = ""
+    dran = [name for kennung, name in DRUCKER_USB.items() if kennung in usb]
+    if not dran:
+        return "kein Drucker angeschlossen"
+    name = dran[0]
+    try:
+        lp = subprocess.run(["lpstat", "-p", name], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        lp = ""
+    if "disabled" in lp:
+        zustand = "Warteschlange gestoppt"
+    elif "printing" in lp:
+        zustand = "druckt"
+    elif "idle" in lp:
+        zustand = "bereit"
+    else:
+        zustand = "Zustand unbekannt"
+    return f"{name} angeschlossen, {zustand}"
+
+
+def _zustand_sammeln(config, state_path, zaehler, offen, ruhend):
+    ordner = config.get("photo_path", "") or str(Path.home())
+    try:
+        frei = shutil.disk_usage(ordner).free // (1024 * 1024)
+    except OSError:
+        frei = None
+    try:
+        laufzeit = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        laufzeit = None
+    stand_datei = Path(__file__).resolve().parent / ".deployed"
+    stand = stand_datei.read_text().strip() if stand_datei.exists() else "unbekannt"
+    netze = [n for n in aktive_verbindungen() if n not in ("lo", "tailscale0")]
+    aktiv = lade_aktiv(state_path)
+    _, dateien = _fotodateien(config)
+    daten = {
+        "stand": stand,
+        "umgebung": config.get("active_environment"),
+        "event_id": int(aktiv["id"]) if aktiv else None,
+        "fotos_gesamt": len(dateien),
+        "offen": offen,
+        "probe": zaehler.get("probe", 0),
+        "ohne_event": zaehler.get("ohne_event", 0),
+        "event_zu": zaehler.get("event_zu", 0),
+        "hochgeladen_sitzung": zustand["sitzung"]["hochgeladen"],
+        "fehler_sitzung": zustand["sitzung"]["fehler"],
+        "ruhend": ruhend,
+        "speicher_frei_mb": frei,
+        "laufzeit_s": laufzeit,
+        "drucker": _drucker_text(config),
+        "netz": ", ".join(netze)[:60],
+        "zu_hause": zustand.get("zu_hause", False),
+        "meldung": re.sub(r"\s+", " ", zustand.get("meldung", ""))[:300],
+    }
+    return {k: v for k, v in daten.items() if v is not None}
+
+
+def melde_zustand(config, daten):
+    """Schickt das Lebenszeichen an den Shop (POST /api/events/zustand)."""
+    try:
+        resp = requests.post(_api_url(config, "/api/events/zustand"), headers=_api_headers(config),
+                             json=daten, timeout=REQUEST_TIMEOUT)
+        if resp.status_code != 200:
+            print(f"[ZUSTAND] Shop antwortet {resp.status_code}: {resp.text[:120]}")
+        return resp.status_code == 200
+    except requests.RequestException as e:
+        print(f"[ZUSTAND] nicht gemeldet: {type(e).__name__}")
+        return False
+
+
 def _events_der_box(config):
     resp = requests.get(_api_url(config, "/api/events/active"), headers=_api_headers(config), timeout=REQUEST_TIMEOUT)
     data = resp.json()
@@ -192,7 +272,8 @@ def durchlauf(config_path, db_path, state_path, cache):
         if time.monotonic() - cache.get("zeit", -1e9) > EVENTS_ALLE_SEKUNDEN or jetzt.is_set():
             try:
                 fotobox, events = _events_der_box(config)
-                cache.update(zeit=time.monotonic(), fotobox=fotobox, events=events, umgebung=config.get("active_environment"))
+                cache.update(zeit=time.monotonic(), fotobox=fotobox, events=events, umgebung=config.get("active_environment"),
+                             melden=True)
                 zustand["online"] = True
             except (requests.RequestException, ValueError, RuntimeError) as e:
                 zustand.update(online=False, meldung=f"Shop nicht erreichbar ({type(e).__name__}); nächster Versuch in einer Minute.")
@@ -255,6 +336,11 @@ def durchlauf(config_path, db_path, state_path, cache):
         if ruhend:
             teile.append(f"{ruhend} Fotos nach {FEHLER_BIS_PAUSE} Fehlern pausiert (Uploader neu starten)")
         zustand["meldung"] = ", ".join(teile) + "." + hinweis
+
+        # Lebenszeichen an den Shop: nach jeder Abfrage der Events (alle 10 Minuten)
+        # und wenn in diesem Durchlauf etwas hochgeladen wurde
+        if cache.pop("melden", False) or geladen:
+            melde_zustand(config, _zustand_sammeln(config, state_path, zaehler, zustand["offen"], ruhend))
     finally:
         db.close()
 
