@@ -13,6 +13,7 @@ from uploadplan import (  # noqa: E402
     ist_probe,
     neue_zuordnungen,
     plane_uploads,
+    upload_ergebnis,
 )
 
 NIE = lambda datei, event_id: False  # noqa: E731
@@ -92,6 +93,24 @@ class PlanTest(unittest.TestCase):
         plan, z = plane_uploads({"e1.jpg": "kunde1"}, self.sitzungen, "production", NIE, {15})
         self.assertEqual(plan, [])
         self.assertEqual(z["event_zu"], 1)
+
+
+class UploadErgebnisTest(unittest.TestCase):
+
+    def test_ok(self):
+        self.assertEqual(upload_ergebnis(200, True), "ok")
+
+    def test_netzprobleme_zaehlen_nicht(self):
+        for a in ("ConnectionError", "ReadTimeout", "ConnectTimeout", "ChunkedEncodingError", "SSLError"):
+            self.assertEqual(upload_ergebnis(None, False, a), "netz", a)
+        for code in (502, 503, 504, 429, 408, 500):
+            self.assertEqual(upload_ergebnis(code, False), "netz", code)
+
+    def test_ablehnung_zaehlt(self):
+        for code in (400, 403, 404, 413, 415):
+            self.assertEqual(upload_ergebnis(code, False), "abgelehnt", code)
+        self.assertEqual(upload_ergebnis(200, False), "abgelehnt")
+        self.assertEqual(upload_ergebnis(None, False, "FileNotFoundError"), "abgelehnt")
 
 
 if __name__ == "__main__":

@@ -90,3 +90,26 @@ def heimnetz_verbunden(aktive_verbindungen, heimnetze):
     """Ist eine der aktiven NetworkManager-Verbindungen ein Heimnetz?"""
     namen = {n.strip() for n in heimnetze if n and n.strip()}
     return any(v.strip() in namen for v in aktive_verbindungen)
+
+
+# Ergebnis eines Uploads: Netzprobleme sind keine Fehler des Fotos. Sie
+# werden nicht gezählt und pausieren nichts; die Box versucht es im nächsten
+# Durchlauf wieder (am Event über Mobilfunk, sonst zu Hause über das WLAN).
+NETZ_AUSNAHMEN = {"ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout", "ChunkedEncodingError",
+                  "SSLError", "ProxyError", "RemoteDisconnected", "ProtocolError"}
+VORUEBERGEHEND = {408, 429, 500, 502, 503, 504}
+
+
+def upload_ergebnis(status_code, erfolg, ausnahme=None):
+    """«ok», «netz» (nicht zählen, später wieder) oder «abgelehnt» (zählt als Fehler).
+
+    status_code: HTTP-Status oder None, erfolg: «success» aus der Antwort,
+    ausnahme: Name der Ausnahme von requests oder None.
+    """
+    if ausnahme is not None:
+        return "netz" if ausnahme in NETZ_AUSNAHMEN else "abgelehnt"
+    if status_code == 200 and erfolg:
+        return "ok"
+    if status_code in VORUEBERGEHEND:
+        return "netz"
+    return "abgelehnt"

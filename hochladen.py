@@ -31,13 +31,13 @@ from uploader import (
     REQUEST_TIMEOUT,
     _api_headers,
     _api_url,
-    api_upload_photo,
     is_uploaded,
     load_config,
     load_raw_config,
     mark_uploaded,
 )
 from uploadplan import (
+    upload_ergebnis,
     erste_sitzung_beim_start,
     heimnetz_verbunden,
     ist_probe,
@@ -46,6 +46,7 @@ from uploadplan import (
 )
 
 EVENTS_ALLE_SEKUNDEN = 600
+UPLOAD_OHNE_FORTSCHRITT_SEKUNDEN = 300   # Abbruch erst nach 5 Minuten ganz ohne Datenfluss (nicht Gesamtdauer)
 ZUSTAND_ALLE_SEKUNDEN = 120     # Lebenszeichen für die Ampel im Admin
 KAMERA_USB = ("04a9:", "04b0:", "054c:", "04cb:")   # Canon, Nikon, Sony, Fujifilm
 HOECHSTENS_JE_DURCHLAUF = 60
@@ -75,7 +76,7 @@ zustand = {
     "zu_hause": False,
     "letzte_pruefung": None,
     "zuletzt_hochgeladen": None,
-    "sitzung": {"hochgeladen": 0, "fehler": 0},
+    "sitzung": {"hochgeladen": 0, "fehler": 0, "netz": 0},
     "zaehler": {},
     "offen": 0,
     "meldung": "Startet …",
@@ -268,6 +269,7 @@ def _zustand_sammeln(config, state_path, zaehler, offen, ruhend):
         "event_zu": zaehler.get("event_zu", 0),
         "hochgeladen_sitzung": zustand["sitzung"]["hochgeladen"],
         "fehler_sitzung": zustand["sitzung"]["fehler"],
+        "netz_abbrueche_sitzung": zustand["sitzung"]["netz"],
         "ruhend": ruhend,
         "speicher_frei_mb": frei,
         "laufzeit_s": laufzeit,
@@ -294,6 +296,31 @@ def melde_zustand(config, daten):
     except requests.RequestException as e:
         print(f"[ZUSTAND] nicht gemeldet: {type(e).__name__}")
         return False
+
+
+def _foto_hochladen(config, event_id, pfad):
+    """Lädt ein Foto hoch. Gibt (art, meldung) zurück, art aus upload_ergebnis():
+    «ok», «netz» (nicht zählen, später wieder) oder «abgelehnt»."""
+    name = os.path.basename(pfad)
+    try:
+        with open(pfad, "rb") as f:
+            resp = requests.post(_api_url(config, f"/api/events/{event_id}/photos"), headers=_api_headers(config),
+                                 files={"photo": (name, f)}, timeout=(15, UPLOAD_OHNE_FORTSCHRITT_SEKUNDEN))
+    except requests.RequestException as e:
+        art = upload_ergebnis(None, False, type(e).__name__)
+        print(f"[UPLOAD] {name}: {type(e).__name__} ({art})")
+        return art, type(e).__name__
+    except OSError as e:
+        print(f"[UPLOAD] {name}: Datei nicht lesbar: {e}")
+        return "abgelehnt", str(e)
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    art = upload_ergebnis(resp.status_code, bool(data.get("success")))
+    if art != "ok":
+        print(f"[UPLOAD] {name}: HTTP {resp.status_code} {data.get('error', '')} ({art})")
+    return art, data.get("error") or f"HTTP {resp.status_code}"
 
 
 def _events_der_box(config):
@@ -364,18 +391,20 @@ def durchlauf(config_path, db_path, state_path, cache):
         geladen = 0
         for datei, event_id in plan[:HOECHSTENS_JE_DURCHLAUF]:
             pfad = os.path.join(ordner, datei)
-            res = api_upload_photo(config, event_id, pfad)
-            if res["success"]:
+            art, meldung = _foto_hochladen(config, event_id, pfad)
+            if art == "ok":
                 mark_uploaded(upload_db, pfad, event_id)
                 geladen += 1
                 zustand["sitzung"]["hochgeladen"] += 1
                 zustand["zuletzt_hochgeladen"] = datetime.now().strftime("%d.%m. %H:%M")
                 _fehler.pop(datei, None)
+            elif art == "netz":
+                # langsames oder unterbrochenes Netz: kein Fehler des Fotos, im nächsten Durchlauf wieder
+                zustand["sitzung"]["netz"] += 1
+                break
             else:
                 _fehler[datei] = _fehler.get(datei, 0) + 1
                 zustand["sitzung"]["fehler"] += 1
-                if "Verbindung" in str(res.get("error", "")) or "Zeitüberschreitung" in str(res.get("error", "")):
-                    break   # Netz weg: nächster Durchlauf
         zustand["offen"] = max(0, len(plan) - geladen)
         # Zu Hause: fälligen Wechsel auf das nächste Event gleich vornehmen (Abfrage alle 10 Minuten
         # oder sobald in diesem Durchlauf hochgeladen wurde)
