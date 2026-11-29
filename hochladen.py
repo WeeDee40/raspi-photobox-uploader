@@ -46,7 +46,10 @@ from uploadplan import (
 )
 
 EVENTS_ALLE_SEKUNDEN = 600
-UPLOAD_OHNE_FORTSCHRITT_SEKUNDEN = 300   # Abbruch erst nach 5 Minuten ganz ohne Datenfluss (nicht Gesamtdauer)
+# Zeitlimit je Foto. Ein einziger Wert, weil requests das ganze Foto in einem Sendevorgang schickt
+# und dafür das Verbindungs-Limit als Gesamtdauer gilt: 300 s reichen bei 0,4 Mbit/s für rund 15 MB
+# (ein Foto hat 1,5–2,6 MB). Getrennte Werte (15, 300) liessen 2,6 MB bei 0,4 Mbit/s nach 15 s scheitern.
+UPLOAD_ZEITLIMIT_SEKUNDEN = 300
 ZUSTAND_ALLE_SEKUNDEN = 120     # Lebenszeichen für die Ampel im Admin
 KAMERA_USB = ("04a9:", "04b0:", "054c:", "04cb:")   # Canon, Nikon, Sony, Fujifilm
 HOECHSTENS_JE_DURCHLAUF = 60
@@ -305,7 +308,7 @@ def _foto_hochladen(config, event_id, pfad):
     try:
         with open(pfad, "rb") as f:
             resp = requests.post(_api_url(config, f"/api/events/{event_id}/photos"), headers=_api_headers(config),
-                                 files={"photo": (name, f)}, timeout=(15, UPLOAD_OHNE_FORTSCHRITT_SEKUNDEN))
+                                 files={"photo": (name, f)}, timeout=UPLOAD_ZEITLIMIT_SEKUNDEN)
     except requests.RequestException as e:
         art = upload_ergebnis(None, False, type(e).__name__)
         print(f"[UPLOAD] {name}: {type(e).__name__} ({art})")
