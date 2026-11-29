@@ -24,7 +24,9 @@ from pathlib import Path
 
 import requests
 
-from automatik import boot_id, lade_aktiv, pibooth_laeuft
+from automatik import (aktive_verbindungen, aktiviere_event, boot_id, lade_aktiv, pibooth_laeuft,
+                       pibooth_neu_starten)
+from eventwahl import waehle_event
 from uploader import (
     REQUEST_TIMEOUT,
     _api_headers,
@@ -93,15 +95,6 @@ def _jetzt_text():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def aktive_verbindungen():
-    try:
-        out = subprocess.run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
-                             capture_output=True, text=True, timeout=10).stdout
-        return [z.replace("\\:", ":") for z in out.splitlines() if z.strip()]
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-
 def _fotodateien(config):
     ordner = config.get("photo_path", "")
     endungen = tuple(config.get("supported_extensions", [".jpg", ".jpeg", ".png"]))
@@ -120,6 +113,42 @@ def _zuordnen(db, config, sitzung):
                        [(d, s, _jetzt_text()) for d, s in neu.items()])
         db.commit()
     return len(neu)
+
+
+def offene_fotos(config_path, db_path, event_id, offene_events):
+    """Wie viele Fotos warten noch auf den Upload zu diesem Event (gleiche
+    Regeln wie der Upload: nach Sitzung, ohne Probebilder)?"""
+    config = load_config(config_path)
+    db = _db(db_path)
+    try:
+        ordner = config.get("photo_path", "")
+        fotos = {d: s for d, s in db.execute("SELECT datei, boot_id FROM foto_sitzung").fetchall()
+                 if os.path.isfile(os.path.join(ordner, d))}
+        sitzungen = {r[0]: {"probe": bool(r[1]), "event_id": r[2], "umgebung": r[3]}
+                     for r in db.execute("SELECT boot_id, probe, event_id, umgebung FROM sitzungen")}
+        plan, _ = plane_uploads(fotos, sitzungen, config.get("active_environment"),
+                                lambda d, e: is_uploaded(db, os.path.join(ordner, d), e), set(offene_events))
+        return sum(1 for _, e in plan if e == int(event_id))
+    finally:
+        db.close()
+
+
+def _wechsel_zu_hause(config_path, db_path, state_path, config, events):
+    """Zu Hause im Betrieb, wenn nichts mehr auf den Upload wartet: Ist das
+    aktive Event vorbei und ein neueres fällig, selbst wechseln und pibooth neu
+    starten (pibooth liest Vorlage und Fotoanzahl nur beim Start). Beim Kunden
+    nie; dort wechselt die Box nur beim Einschalten."""
+    aktiv = lade_aktiv(state_path)
+    umgebung = config.get("active_environment")
+    event, behalten, grund = waehle_event(aktiv, events, datetime.now().date(), 0, umgebung, True)
+    if event is None or behalten:
+        return None
+    ok, res = aktiviere_event(config, int(event["id"]), state_path, "automatisch")
+    if not ok:
+        return f"Wechsel zu Event {event['id']} fehlgeschlagen: {res}"
+    sitzung_event_setzen(config_path, db_path, state_path)
+    neustart = pibooth_neu_starten() if pibooth_laeuft() else "pibooth lief nicht"
+    return f"Zu Hause auf «{res.get('event_name')}» ({res.get('event_date')}) gewechselt, {grund}; {neustart}."
 
 
 def sitzung_starten(config_path, db_path, state_path):
@@ -348,6 +377,13 @@ def durchlauf(config_path, db_path, state_path, cache):
                 if "Verbindung" in str(res.get("error", "")) or "Zeitüberschreitung" in str(res.get("error", "")):
                     break   # Netz weg: nächster Durchlauf
         zustand["offen"] = max(0, len(plan) - geladen)
+        # Zu Hause: fälligen Wechsel auf das nächste Event gleich vornehmen (Abfrage alle 10 Minuten
+        # oder sobald in diesem Durchlauf hochgeladen wurde)
+        if zustand.get("zu_hause") and (cache.get("melden") or geladen) and zustand["offen"] == 0:
+            wechsel = _wechsel_zu_hause(config_path, db_path, state_path, config, cache.get("events", []))
+            if wechsel:
+                print(f"[AUTO] {wechsel}")
+                hinweis = " " + wechsel
         if zustand["offen"] and _offen_seit is None:
             _offen_seit = time.monotonic()
         elif not zustand["offen"]:

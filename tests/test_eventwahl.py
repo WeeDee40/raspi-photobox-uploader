@@ -86,5 +86,40 @@ class EventwahlTest(unittest.TestCase):
         self.assertTrue(behalten)
 
 
+class MietendeTest(unittest.TestCase):
+    """Miete Fr 04.12. bis Mo 07.12., Event-Datum 04.12., nächstes Event der Box am 12.12."""
+
+    def setUp(self):
+        self.events = [dict(ev(13, "2026-12-04"), mietende="2026-12-07"), dict(ev(15, "2026-12-12"), mietende="2026-12-14")]
+
+    def test_beim_kunden_bis_mietende(self):
+        # Sa 05.12. beim Kunden neu eingeschaltet, alles hochgeladen: bleibt bei 13
+        e, behalten, grund = waehle_event(aktiv(13), self.events, date(2026, 12, 5), 0, "production", zu_hause=False)
+        self.assertEqual(e["id"], 13)
+        self.assertTrue(behalten)
+        self.assertIn("Miete", grund)
+
+    def test_beim_kunden_nach_mietende_naechstes(self):
+        e, behalten, _ = waehle_event(aktiv(13), self.events, date(2026, 12, 8), 0, "production", zu_hause=False)
+        self.assertEqual(e["id"], 15)
+        self.assertFalse(behalten)
+
+    def test_frueh_zurueck_zu_hause_naechstes(self):
+        # Sa 05.12. zu Hause, alles hochgeladen: gleich bereit für das nächste Event
+        e, behalten, _ = waehle_event(aktiv(13), self.events, date(2026, 12, 5), 0, "production", zu_hause=True)
+        self.assertEqual(e["id"], 15)
+        self.assertFalse(behalten)
+
+    def test_frueh_zurueck_zu_hause_mit_offenen_fotos_bleibt(self):
+        e, behalten, _ = waehle_event(aktiv(13), self.events, date(2026, 12, 5), 4, "production", zu_hause=True)
+        self.assertEqual(e["id"], 13)
+        self.assertTrue(behalten)
+
+    def test_ohne_mietende_gilt_event_datum(self):
+        events = [ev(13, "2026-12-04"), ev(15, "2026-12-12")]
+        e, _, _ = waehle_event(aktiv(13), events, date(2026, 12, 5), 0, "production", zu_hause=False)
+        self.assertEqual(e["id"], 15)
+
+
 if __name__ == "__main__":
     unittest.main()

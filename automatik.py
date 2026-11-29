@@ -11,6 +11,7 @@ nichts selbst: dann bleibt alles wie bisher, Event von Hand wählen.
 """
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 import requests
 
 from eventwahl import waehle_event
+from uploadplan import heimnetz_verbunden
 from uploader import (
     REQUEST_TIMEOUT,
     _api_headers,
@@ -44,6 +46,50 @@ def boot_id():
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
         return ""
+
+
+def aktive_verbindungen():
+    """Namen der aktiven NetworkManager-Verbindungen."""
+    try:
+        out = subprocess.run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return [z.replace("\\:", ":") for z in out.splitlines() if z.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def box_zu_hause(config_path):
+    """Ist die Box mit einem Heimnetz verbunden? Ohne eingetragenes Heimnetz
+    False: Dann gilt sie als «beim Kunden» und behält ihr Event bis zum
+    Mietende (die vorsichtigere Wahl)."""
+    from uploader import load_raw_config
+    heimnetze = load_raw_config(config_path).get("heimnetze", [])
+    return bool(heimnetze) and heimnetz_verbunden(aktive_verbindungen(), heimnetze)
+
+
+def pibooth_neu_starten():
+    """Beendet pibooth und startet es über das Startskript neu, damit es die
+    neue Vorlage und Fotoanzahl liest. Gestartet wird über den Dienstmanager des
+    Benutzers (systemd-run --user), sonst beendete ein Neustart des Uploaders
+    pibooth mit. Gibt eine kurze Beschreibung zurück."""
+    subprocess.run(["pkill", "-f", "pibooth_env/bin/[p]ibooth"], capture_output=True)
+    time.sleep(3)
+    skript = str(Path.home() / "start_pibooth_reliable.sh")
+    umgebung = dict(os.environ, DISPLAY=":0", XAUTHORITY=str(Path.home() / ".Xauthority"),
+                    XDG_RUNTIME_DIR="/run/user/%d" % os.getuid(),
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/%d/bus" % os.getuid())
+    try:
+        r = subprocess.run(["systemd-run", "--user", "--collect", "--unit=pibooth-neustart-%d" % int(time.time()),
+                            "--setenv=DISPLAY=:0", "--setenv=XAUTHORITY=" + umgebung["XAUTHORITY"], skript],
+                           env=umgebung, capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            return "pibooth neu gestartet"
+        print(f"[AUTO] systemd-run --user scheiterte: {r.stderr.strip()[:200]}")
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[AUTO] systemd-run --user nicht möglich: {e}")
+    subprocess.Popen(["setsid", skript], env=umgebung, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return "pibooth neu gestartet (Rückfall setsid)"
 
 
 def pibooth_laeuft():
@@ -158,7 +204,7 @@ def _events_der_box(config):
     return data.get("fotobox"), data.get("events", [])
 
 
-def eventwahl_beim_start(config_path, state_path, db_path):
+def eventwahl_beim_start(config_path, state_path, db_path, offene_zaehler=None):
     """Läuft einmal beim Start des Dienstes (eigener Faden)."""
     try:
         config = load_config(config_path)
@@ -192,9 +238,12 @@ def eventwahl_beim_start(config_path, state_path, db_path):
         umgebung = config.get("active_environment", "production")
         offene = 0
         if bisher and bisher.get("_environment") == umgebung and any(int(e["id"]) == int(bisher["id"]) for e in events):
-            offene = _offene_fotos(config, bisher, db_path)
+            # wie der Upload selbst: nach Sitzung (hochladen.offene_fotos), sonst alter Zeitfilter
+            offene = (offene_zaehler(int(bisher["id"]), {int(e["id"]) for e in events})
+                      if offene_zaehler else _offene_fotos(config, bisher, db_path))
 
-        event, behalten, grund = waehle_event(bisher, events, date.today(), offene, umgebung)
+        zu_hause = box_zu_hause(config_path)
+        event, behalten, grund = waehle_event(bisher, events, date.today(), offene, umgebung, zu_hause)
 
         if event is None:
             if bisher is not None:

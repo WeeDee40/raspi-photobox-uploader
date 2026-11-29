@@ -311,7 +311,10 @@ def _hintergrund_start():
         hochladen.sitzung_starten(CONFIG_PATH, DB_PATH, STATE_PATH)
     except Exception as e:
         print(f"[START] Sitzung anlegen fehlgeschlagen: {e}")
-    automatik.eventwahl_beim_start(CONFIG_PATH, STATE_PATH, DB_PATH)
+    automatik.eventwahl_beim_start(
+        CONFIG_PATH, STATE_PATH, DB_PATH,
+        offene_zaehler=lambda eid, offene: hochladen.offene_fotos(CONFIG_PATH, DB_PATH, eid, offene),
+    )
     try:
         hochladen.sitzung_event_setzen(CONFIG_PATH, DB_PATH, STATE_PATH)
     except Exception as e:
